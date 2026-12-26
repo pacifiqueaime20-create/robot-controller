@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Robot Controller</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: flex; justify-content: center; align-items: center; padding: 16px;
+         font-family: system-ui, sans-serif; color: #e2e8f0; background: radial-gradient(circle at top, #1e293b, #020617 70%); }
+  main { width: 100%; max-width: 380px; text-align: center; }
+  h1 { margin: 0 0 12px; font-size: 24px; letter-spacing: 3px; color: #38bdf8; }
+  .card { background: #0f172acc; border: 1px solid #1e3a5f; border-radius: 20px; padding: 16px; margin-bottom: 14px; }
+  button { width: 100%; border: 0; border-radius: 12px; padding: 14px; font-size: 16px; font-weight: 700; color: #fff; cursor: pointer; }
+  #connect { background: linear-gradient(90deg, #0284c7, #2563eb); }
+  #connect.on { background: #166534; }
+  #devices button { display: flex; justify-content: space-between; gap: 8px; margin-top: 8px; background: #1e293b; text-align: left; font-weight: 500; }
+  #stop { background: linear-gradient(90deg, #dc2626, #b91c1c); }
+  #status { margin: 10px 0 0; font-size: 14px; color: #94a3b8; }
+  #joystick { position: relative; width: 240px; height: 240px; margin: 4px auto 12px; border-radius: 50%; touch-action: none; user-select: none;
+              background: radial-gradient(circle, #1e293b, #0b1220); border: 2px solid #38bdf8; box-shadow: 0 0 30px #38bdf855; cursor: grab; }
+  #knob { position: absolute; left: 80px; top: 80px; width: 80px; height: 80px; border-radius: 50%; pointer-events: none;
+          background: radial-gradient(circle at 35% 30%, #7dd3fc, #0369a1); box-shadow: 0 8px 18px #000a; }
+  .arrow { position: absolute; color: #475569; font-size: 20px; pointer-events: none; }
+  #direction { font-size: 20px; font-weight: 700; color: #38bdf8; }
+</style>
+</head>
+<body>
+<main>
+  <h1>ROBOT CONTROL</h1>
+
+  <div class="card">
+    <button id="connect">Connect Bluetooth</button>
+    <div id="devices"></div>
+    <p id="status">Not connected</p>
+  </div>
+
+  <div class="card">
+    <div id="joystick">
+      <span class="arrow" style="top:10px;left:110px">▲</span>
+      <span class="arrow" style="bottom:10px;left:110px">▼</span>
+      <span class="arrow" style="left:14px;top:106px">◀</span>
+      <span class="arrow" style="right:14px;top:106px">▶</span>
+      <div id="knob"></div>
+    </div>
+    <div id="direction">STOP</div>
+  </div>
+
+  <button id="stop">■ STOP</button>
+</main>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const names = { F: 'FORWARD', B: 'BACKWARD', L: 'LEFT', R: 'RIGHT', S: 'STOP' };
+  const joystick = $('joystick'), knob = $('knob');
+  let writer = null;          // used with Live Server / HTTPS (browser Bluetooth)
+  let useServer = false;      // true when this page is served by app.py
+  let current = 'S';
+  let queue = Promise.resolve();
+
+  let port = null;            // browser Bluetooth port
+  let connected = false;
+
+  function show(isConnected, message) {
+    connected = isConnected;
+    $('connect').classList.toggle('on', connected);
+    $('connect').textContent = connected ? 'Disconnect Bluetooth' : 'Connect Bluetooth';
+    $('status').textContent = message;
+  }
+
+  // Commands are sent one at a time, in order
+  function send(command) {
+    command = { F: 'U', B: 'D' }[command] || command;   // robot keys: U = forward, D = back
+    queue = queue.then(async () => {
+      if (!connected) return;
+      try {
+        if (useServer) {
+          const response = await fetch('/cmd/' + command, { method: 'POST' });
+          if (!response.ok) show(false, await response.text());
+        } else {
+          await writer.write(new TextEncoder().encode(command));
+        }
+      } catch (error) {
+        show(false, 'Connection lost: ' + error.message);
+      }
+    });
+  }
+
+  function move(command) {
+    $('direction').textContent = names[command];
+    if (command === current) return;
+    current = command;
+    send(command);
+  }
+
+  function ready(message) {
+    show(true, message);
+    current = 'S';
+    send('S');
+  }
+
+  // Is app.py serving this page?
+  const modeCheck = fetch('/mode').then((r) => r.text()).then(async (mode) => {
+    if (mode !== 'server') return;
+    useServer = true;
+    const state = await (await fetch('/state')).json();
+    if (state.port) ready('Connected to ' + state.port);
+  }).catch(() => {});
+
+  // Like connecting a speaker: show the devices, then tap one
+  async function showDevices() {
+    const list = await (await fetch('/ports')).json();
+    $('devices').replaceChildren();
+    $('status').textContent = list.length ? 'Choose your robot (HC-05)' : 'No devices. Pair HC-05 in Bluetooth settings first.';
+    for (const device of list) {
+      const item = document.createElement('button');
+      item.textContent = '🔵 ' + device.name + ' (' + device.port + ')';
+      item.addEventListener('click', async () => {
+        $('status').textContent = 'Connecting...';
+        const response = await fetch('/connect?port=' + encodeURIComponent(device.port), { method: 'POST' });
+        const message = await response.text();
+        if (!response.ok) { $('status').textContent = message; return; }
+        $('devices').replaceChildren();
+        ready(message);
+      });
+      $('devices').append(item);
+    }
+  }
+
+  async function disconnect() {
+    release();
+    await queue;                       // let "stop" go out first
+    if (useServer) {
+      await fetch('/disconnect', { method: 'POST' });
+    } else {
+      try { writer.releaseLock(); await port.close(); } catch (error) { /* already closed */ }
+      writer = port = null;
+    }
+    show(false, 'Disconnected');
+  }
+
+  $('connect').addEventListener('click', async () => {
+    await modeCheck;
+    try {
+      if (connected) return await disconnect();
+      if (useServer) return await showDevices();
+      if (!('serial' in navigator)) {
+        $('status').textContent = 'This browser does not support it. Use Chrome or Edge.';
+        return;
+      }
+      if (port) { try { writer.releaseLock(); await port.close(); } catch (error) { /* old port */ } }
+      port = await navigator.serial.requestPort();
+      await port.open({ baudRate: 9600 });
+      writer = port.writable.getWriter();
+      ready('Connected');
+    } catch (error) {
+      show(false, 'Connection failed: ' + error.message);
+    }
+  });
+
+  // Joystick
+  let activePointer = null;
+
+  function update(event) {
+    const box = joystick.getBoundingClientRect();
+    let x = event.clientX - box.left - box.width / 2;
+    let y = event.clientY - box.top - box.height / 2;
+    const distance = Math.hypot(x, y), limit = 80;
+    if (distance > limit) { x *= limit / distance; y *= limit / distance; }
+    knob.style.transform = `translate(${x}px, ${y}px)`;
+    if (distance < 30) move('S');                       // dead zone in the middle
+    else if (Math.abs(y) >= Math.abs(x)) move(y < 0 ? 'F' : 'B');
+    else move(x < 0 ? 'L' : 'R');
+  }
+
+  function release() {
+    activePointer = null;
+    knob.style.transform = '';
+    move('S');
+  }
+
+  joystick.addEventListener('pointerdown', (event) => {
+    if (activePointer !== null) return;
+    activePointer = event.pointerId;
+    joystick.setPointerCapture(event.pointerId);
+    update(event);
+  });
+  joystick.addEventListener('pointermove', (event) => {
+    if (event.pointerId === activePointer) update(event);
+  });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    joystick.addEventListener(type, (event) => {
+      if (event.pointerId === activePointer) release();
+    });
+  }
+
+  $('stop').addEventListener('click', () => { release(); send('S'); });
+  // Keyboard: arrows to move, Space to stop
+  const keys = { ArrowUp: 'F', ArrowDown: 'B', ArrowLeft: 'L', ArrowRight: 'R', ' ': 'S' };
+  document.addEventListener('keydown', (event) => {
+    if (!keys[event.key]) return;
+    event.preventDefault();
+    move(keys[event.key]);
+  });
+  document.addEventListener('keyup', (event) => {
+    if (keys[event.key]) move('S');
+  });
+
+  // Stop the robot if you leave this page
+  window.addEventListener('blur', release);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) release(); });
+</script>
+</body>
+</html>
